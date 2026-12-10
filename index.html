@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relief</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #08080a; overflow: hidden; font-family: system-ui, sans-serif; color: #ddd; }
+  canvas { display: block; cursor: crosshair; }
+  #hint { position: fixed; left: 50%; transform: translateX(-50%); bottom: 10px; color: #8a8a95; font-size: 12px; pointer-events: none; user-select: none; white-space: nowrap; }
+
+  #maps { position: fixed; left: 12px; top: 12px; width: 260px; background: rgba(20,20,24,.92); border: 1px solid #2a2a30;
+          border-radius: 8px; padding: 10px; font-size: 12px; backdrop-filter: blur(6px); max-height: calc(100vh - 60px); overflow: auto; }
+  #maps h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+  #maps h2 button { font-size: 11px; }
+  #drop { border: 1px dashed #444; border-radius: 6px; padding: 12px 8px; text-align: center; color: #999; cursor: pointer; line-height: 1.4; }
+  #drop:hover, body.dragging #drop { border-color: #8ab4ff; color: #cfe0ff; background: rgba(138,180,255,.06); }
+  .item { display: grid; grid-template-columns: 52px 1fr 20px; gap: 8px; align-items: center; margin-top: 8px; }
+  .item img { width: 52px; height: 52px; object-fit: cover; border-radius: 4px; background: #222; }
+  .item .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #aaa; margin-bottom: 4px; }
+  .item select { width: 100%; background: #111; color: #eee; border: 1px solid #333; border-radius: 4px; padding: 3px; font-size: 12px; }
+  .item .rm { background: none; border: 0; color: #777; cursor: pointer; font-size: 16px; padding: 0; }
+  .item .rm:hover { color: #f88; }
+  .warn { color: #f0b46a; margin-top: 8px; }
+  .note { color: #777; margin-top: 8px; line-height: 1.4; }
+  button { background: #222; color: #ddd; border: 1px solid #3a3a40; border-radius: 4px; padding: 3px 8px; cursor: pointer; }
+  button:hover { background: #2c2c33; }
+  #dragcover { position: fixed; inset: 0; border: 3px dashed #8ab4ff; background: rgba(10,20,40,.35); display: none; pointer-events: none;
+               align-items: center; justify-content: center; font-size: 20px; color: #cfe0ff; }
+  body.dragging #dragcover { display: flex; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+  "lil-gui": "https://unpkg.com/lil-gui@0.20.0/dist/lil-gui.esm.min.js"
+} }
+</script>
+</head>
+<body>
+<div id="maps">
+  <h2>Maps <button id="demoBtn" title="Reload the example maps">Load demo</button></h2>
+  <div id="drop">Drop images here or click to choose<br><span style="font-size:11px">then tag each one below</span></div>
+  <input id="file" type="file" accept="image/*" multiple hidden>
+  <div id="list"></div>
+  <div id="warn" class="warn"></div>
+  <div class="note">
+    <b>Normal</b>: tangent-space normal map (purple/blue).<br>
+    <b>Color</b>: the base photo / albedo.<br>
+    <b>Surface</b>: grayscale roughness; used as the base image when there is no Color map.<br>
+    <b>Reflect</b>: grayscale shininess (white = glossy).<br>
+    Missing maps fall back to flat / neutral. Images stay in your browser; nothing is uploaded.
+  </div>
+</div>
+<div id="dragcover">Drop images to add them</div>
+<div id="hint">Move mouse to aim the light · scroll = light height · click = pin/unpin</div>
+
+<script type="module">
+import * as THREE from 'three';
+import GUI from 'lil-gui';
+
+const ROLES = { normal: 'Normal', color: 'Color', surface: 'Surface / roughness', reflect: 'Reflect / specular', none: 'Ignore' };
+const DEMO = [
+  { name: 'demo normal',  url: './demo/normal.jpg',  role: 'normal' },
+  { name: 'demo reflect', url: './demo/reflect.jpg', role: 'reflect' },
+  { name: 'demo surface', url: './demo/surface.jpg', role: 'surface' },
+];
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // encoding is done in the shader
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -10, 10);
+
+function solidTex(r, g, b) {
+  const t = new THREE.DataTexture(new Uint8Array([r, g, b, 255]), 1, 1);
+  t.needsUpdate = true;
+  return t;
+}
+const FALLBACK = {
+  normal: solidTex(128, 128, 255),
+  color: solidTex(200, 200, 200),
+  surface: solidTex(180, 180, 180),
+  reflect: solidTex(0, 0, 0),
+};
+
+const params = {
+  view: 'lit',
+  followMouse: true,
+  lightHeight: 0.22,
+  lightColor: '#ffe2bf',
+  intensity: 6.0,
+  falloff: 8.0,
+  ambient: 0.06,
+  ambientColor: '#6f7fa8',
+  normalStrength: 1.0,
+  flipNormalY: false,
+  flipNormalX: false,
+  specular: 1.4,
+  specBase: 0.15,
+  roughMin: 0.15,
+  roughMax: 0.75,
+  invertRough: false,
+  albedoTint: '#ffffff',
+  albedoGamma: 1.0,
+  showLight: true,
+  exposure: 1.0,
+  orbit: false,
+  orbitSpeed: 0.6,
+  fill: false,
+  fillColor: '#4a7dff',
+  fillIntensity: 0.8,
+};
+
+const uniforms = {
+  tNormal:  { value: FALLBACK.normal },
+  tColor:   { value: FALLBACK.color },
+  tReflect: { value: FALLBACK.reflect },
+  tSurface: { value: FALLBACK.surface },
+  uHasColor: { value: 0 },
+  uHasSurface: { value: 0 },
+  uLightPos: { value: new THREE.Vector3(0.2, 0.2, params.lightHeight) },
+  uLightColor: { value: new THREE.Color(params.lightColor) },
+  uIntensity: { value: params.intensity },
+  uFalloff: { value: params.falloff },
+  uFillPos: { value: new THREE.Vector3(-0.6, -0.3, 0.5) },
+  uFillColor: { value: new THREE.Color(params.fillColor) },
+  uFillIntensity: { value: 0 },
+  uAmbient: { value: params.ambient },
+  uAmbientColor: { value: new THREE.Color(params.ambientColor) },
+  uNormalStrength: { value: params.normalStrength },
+  uFlip: { value: new THREE.Vector2(1, 1) },
+  uSpecular: { value: params.specular },
+  uSpecBase: { value: params.specBase },
+  uRough: { value: new THREE.Vector2(params.roughMin, params.roughMax) },
+  uInvertRough: { value: 0 },
+  uTint: { value: new THREE.Color(params.albedoTint) },
+  uAlbedoGamma: { value: params.albedoGamma },
+  uShowLight: { value: 1 },
+  uExposure: { value: params.exposure },
+  uView: { value: 0 },
+};
+
+const material = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    varying vec3 vPos;
+    void main() {
+      vUv = uv;
+      vPos = position; // plane spans x in [-aspect/2, aspect/2], y in [-0.5, 0.5], z = 0
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tNormal, tColor, tReflect, tSurface;
+    uniform float uHasColor, uHasSurface;
+    uniform vec3 uLightPos, uLightColor, uFillPos, uFillColor, uAmbientColor, uTint;
+    uniform float uIntensity, uFalloff, uFillIntensity, uAmbient, uNormalStrength;
+    uniform float uSpecular, uSpecBase, uInvertRough, uAlbedoGamma, uShowLight, uExposure, uView;
+    uniform vec2 uFlip, uRough;
+    varying vec2 vUv;
+    varying vec3 vPos;
+
+    vec3 toLinear(vec3 c) { return pow(c, vec3(2.2)); }
+    vec3 toSRGB(vec3 c)   { return pow(c, vec3(1.0 / 2.2)); }
+    vec3 aces(vec3 x) {
+      return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    }
+    float D_GGX(float NoH, float a) {
+      float a2 = a * a;
+      float d = NoH * NoH * (a2 - 1.0) + 1.0;
+      return a2 / (3.14159 * d * d);
+    }
+    vec3 shade(vec3 lpos, vec3 lcol, float lint, vec3 N, vec3 V, vec3 albedo, float rough, float specAmt) {
+      vec3 Lv = lpos - vPos;
+      float d = length(Lv);
+      vec3 L = Lv / d;
+      float att = lint / (1.0 + uFalloff * d * d);
+      float NoL = max(dot(N, L), 0.0);
+      vec3 H = normalize(L + V);
+      float NoH = max(dot(N, H), 0.0);
+      float VoH = max(dot(V, H), 0.0);
+      float a = rough * rough;
+      float F = specAmt + (1.0 - specAmt) * pow(1.0 - VoH, 5.0) * specAmt;
+      float spec = D_GGX(NoH, a) * F * 0.25;
+      return lcol * att * NoL * (albedo + spec * uSpecular);
+    }
+
+    void main() {
+      vec3 n = texture2D(tNormal, vUv).xyz * 2.0 - 1.0;
+      n.xy *= uFlip;
+      n.xy *= uNormalStrength;
+      vec3 N = normalize(n);
+
+      vec3 color = texture2D(tColor, vUv).rgb;
+      float refl = texture2D(tReflect, vUv).r;
+      float surf = texture2D(tSurface, vUv).r;
+
+      if (uView > 0.5) {
+        vec3 dbg = uView < 1.5 ? texture2D(tNormal, vUv).rgb
+                 : uView < 2.5 ? color
+                 : uView < 3.5 ? vec3(surf)
+                 : vec3(refl);
+        gl_FragColor = vec4(dbg, 1.0);
+        return;
+      }
+
+      // base image: the Color map if given, else the grayscale Surface map
+      vec3 base = uHasColor > 0.5 ? color : vec3(surf);
+      vec3 albedo = toLinear(pow(base, vec3(uAlbedoGamma))) * toLinear(uTint);
+      // roughness: the Surface map if given, else the luminance of the Color map
+      float rSrc = uHasSurface > 0.5 ? surf : dot(color, vec3(0.299, 0.587, 0.114));
+      rSrc = mix(rSrc, 1.0 - rSrc, uInvertRough);
+      float rough = clamp(mix(uRough.x, uRough.y, rSrc), 0.04, 1.0);
+      float specAmt = clamp(uSpecBase + refl, 0.0, 1.0);
+
+      vec3 V = vec3(0.0, 0.0, 1.0);
+      vec3 col = albedo * uAmbientColor * uAmbient * (0.5 + 0.5 * N.z);
+      col += shade(uLightPos, uLightColor, uIntensity, N, V, albedo, rough, specAmt);
+      if (uFillIntensity > 0.0)
+        col += shade(uFillPos, uFillColor, uFillIntensity, N, V, albedo, rough, specAmt);
+
+      if (uShowLight > 0.5) {
+        float dd = length(vPos.xy - uLightPos.xy);
+        float r = 0.006 + 0.02 * uLightPos.z;
+        col += uLightColor * (smoothstep(r, 0.0, dd) * 4.0 + 0.0025 / (dd * dd + 0.0004) * 0.02);
+      }
+
+      col = aces(col * uExposure);
+      gl_FragColor = vec4(toSRGB(col), 1.0);
+    }`,
+});
+
+let aspect = 3 / 4;
+const plane = new THREE.Mesh(new THREE.PlaneGeometry(aspect, 1), material);
+scene.add(plane);
+
+function setAspect(a) {
+  if (!a || Math.abs(a - aspect) < 1e-4) return;
+  aspect = a;
+  plane.geometry.dispose();
+  plane.geometry = new THREE.PlaneGeometry(aspect, 1);
+  resize();
+}
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h);
+  const view = w / h;
+  const margin = 1.04;
+  let halfH = 0.5 * margin, halfW = halfH * view;
+  if (view < aspect) { halfW = (aspect / 2) * margin; halfH = halfW / view; }
+  Object.assign(camera, { left: -halfW, right: halfW, top: halfH, bottom: -halfH });
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- map library: uploaded images, each tagged with a role ----------
+const items = []; // { id, name, url, img, tex, role, stats }
+let nextId = 1;
+const listEl = document.getElementById('list');
+const warnEl = document.getElementById('warn');
+
+function loadImage(url) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = rej;
+    img.src = url;
+  });
+}
+
+// mean colour + chroma of a downscaled copy, used to guess each image's role
+function imageStats(img) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 48;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(img, 0, 0, 48, 48);
+  const d = g.getImageData(0, 0, 48, 48).data;
+  let r = 0, gr = 0, b = 0, chroma = 0;
+  const n = d.length / 4;
+  for (let i = 0; i < d.length; i += 4) {
+    r += d[i]; gr += d[i + 1]; b += d[i + 2];
+    chroma += Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]);
+  }
+  return { r: r / n / 255, g: gr / n / 255, b: b / n / 255, chroma: chroma / n / 255 };
+}
+
+function guessRole(s, taken) {
+  const isNormal = s.b > 0.6 && s.b > s.r + 0.1 && s.b > s.g + 0.1 && Math.abs(s.r - 0.5) < 0.25 && Math.abs(s.g - 0.5) < 0.25;
+  const lum = (s.r + s.g + s.b) / 3;
+  const prefs = isNormal ? ['normal', 'color', 'surface', 'reflect']
+    : s.chroma > 0.08 ? ['color', 'surface', 'reflect', 'normal']
+    : lum < 0.35 ? ['reflect', 'surface', 'color', 'normal']
+    : ['surface', 'reflect', 'color', 'normal'];
+  return prefs.find(r => !taken.has(r)) ?? 'none';
+}
+
+function makeTex(img) {
+  const t = new THREE.Texture(img);
+  t.colorSpace = THREE.NoColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.needsUpdate = true;
+  return t;
+}
+
+async function addImage(name, url, role) {
+  const img = await loadImage(url);
+  const stats = imageStats(img);
+  const taken = new Set(items.map(i => i.role));
+  const item = { id: nextId++, name, url, img, tex: makeTex(img), stats, role: role ?? guessRole(stats, taken) };
+  // a role holds one image: the newest one takes it over
+  if (item.role !== 'none') items.forEach(i => { if (i.role === item.role) i.role = 'none'; });
+  items.push(item);
+  apply();
+}
+
+function removeItem(id) {
+  const i = items.findIndex(x => x.id === id);
+  if (i < 0) return;
+  const [it] = items.splice(i, 1);
+  it.tex.dispose();
+  if (it.url.startsWith('blob:')) URL.revokeObjectURL(it.url);
+  apply();
+}
+
+function apply() {
+  const byRole = r => items.find(i => i.role === r);
+  const n = byRole('normal'), c = byRole('color'), s = byRole('surface'), r = byRole('reflect');
+  uniforms.tNormal.value  = n ? n.tex : FALLBACK.normal;
+  uniforms.tColor.value   = c ? c.tex : FALLBACK.color;
+  uniforms.tSurface.value = s ? s.tex : FALLBACK.surface;
+  uniforms.tReflect.value = r ? r.tex : FALLBACK.reflect;
+  uniforms.uHasColor.value = c ? 1 : 0;
+  uniforms.uHasSurface.value = s ? 1 : 0;
+
+  const lead = n ?? c ?? s ?? r;
+  if (lead) setAspect(lead.img.naturalWidth / lead.img.naturalHeight);
+
+  const used = [n, c, s, r].filter(Boolean);
+  const mismatched = used.some(i => Math.abs(i.img.naturalWidth / i.img.naturalHeight - aspect) > 0.01);
+  warnEl.textContent = !items.length ? ''
+    : !n ? 'No Normal map tagged: lighting will be flat.'
+    : mismatched ? 'Tagged maps have different aspect ratios; they are stretched to fit.'
+    : '';
+  renderList();
+}
+
+function renderList() {
+  listEl.replaceChildren(...items.map(it => {
+    const row = document.createElement('div');
+    row.className = 'item';
+    row.dataset.role = it.role;
+    const thumb = document.createElement('img');
+    thumb.src = it.url;
+    const mid = document.createElement('div');
+    const name = document.createElement('div');
+    name.className = 'name';
+    name.textContent = it.name;
+    name.title = it.name;
+    const sel = document.createElement('select');
+    for (const [k, label] of Object.entries(ROLES)) sel.add(new Option(label, k, false, k === it.role));
+    sel.onchange = () => {
+      if (sel.value !== 'none') items.forEach(i => { if (i !== it && i.role === sel.value) i.role = 'none'; });
+      it.role = sel.value;
+      apply();
+    };
+    mid.append(name, sel);
+    const rm = document.createElement('button');
+    rm.className = 'rm';
+    rm.textContent = '×';
+    rm.title = 'Remove';
+    rm.onclick = () => removeItem(it.id);
+    row.append(thumb, mid, rm);
+    return row;
+  }));
+}
+
+function addFiles(files) {
+  const imgs = [...files].filter(f => f.type.startsWith('image/'));
+  // run in order so guesses see earlier picks
+  imgs.reduce((p, f) => p.then(() => addImage(f.name, URL.createObjectURL(f)).catch(() => {})), Promise.resolve());
+}
+
+async function loadDemo() {
+  [...items].forEach(i => removeItem(i.id));
+  for (const d of DEMO) await addImage(d.name, d.url, d.role);
+}
+
+const fileEl = document.getElementById('file');
+document.getElementById('drop').onclick = () => fileEl.click();
+fileEl.onchange = () => { addFiles(fileEl.files); fileEl.value = ''; };
+document.getElementById('demoBtn').onclick = loadDemo;
+
+let dragDepth = 0;
+addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; document.body.classList.add('dragging'); });
+addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dragging'); } });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dragging');
+  addFiles(e.dataTransfer.files);
+});
+addEventListener('paste', e => addFiles([...e.clipboardData.files]));
+
+loadDemo();
+
+// ---------- mouse → light ----------
+const mouse = new THREE.Vector2(0.15, 0.15);
+const target = new THREE.Vector2(0.15, 0.15);
+let pinned = false;
+function toWorld(e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  const u = (e.clientX - r.left) / r.width;
+  const v = 1 - (e.clientY - r.top) / r.height;
+  return new THREE.Vector2(
+    THREE.MathUtils.lerp(camera.left, camera.right, u),
+    THREE.MathUtils.lerp(camera.bottom, camera.top, v),
+  );
+}
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!pinned && params.followMouse) target.copy(toWorld(e));
+});
+renderer.domElement.addEventListener('pointerdown', e => {
+  pinned = !pinned;
+  if (!pinned) target.copy(toWorld(e));
+});
+renderer.domElement.addEventListener('wheel', e => {
+  e.preventDefault();
+  params.lightHeight = THREE.MathUtils.clamp(params.lightHeight * Math.exp(e.deltaY * 0.0015), 0.02, 3);
+  gui.controllersRecursive().forEach(c => c.updateDisplay());
+}, { passive: false });
+
+// ---------- GUI ----------
+const gui = new GUI({ title: 'Relief' });
+const setU = k => v => { uniforms[k].value = v; };
+gui.add(params, 'view', { Lit: 'lit', Normal: 'normal', Color: 'color', Surface: 'surface', Reflect: 'reflect' })
+  .onChange(v => uniforms.uView.value = { lit: 0, normal: 1, color: 2, surface: 3, reflect: 4 }[v]);
+
+const fl = gui.addFolder('Key light');
+fl.add(params, 'followMouse');
+fl.add(params, 'orbit').name('auto orbit');
+fl.add(params, 'orbitSpeed', 0.05, 3);
+fl.add(params, 'lightHeight', 0.02, 3).name('height');
+fl.addColor(params, 'lightColor').name('color').onChange(v => uniforms.uLightColor.value.set(v));
+fl.add(params, 'intensity', 0, 15).onChange(setU('uIntensity'));
+fl.add(params, 'falloff', 0, 20).onChange(setU('uFalloff'));
+fl.add(params, 'showLight').name('show light').onChange(v => uniforms.uShowLight.value = v ? 1 : 0);
+
+const ff = gui.addFolder('Fill light (opposite key)');
+ff.add(params, 'fill').name('enabled').onChange(v => uniforms.uFillIntensity.value = v ? params.fillIntensity : 0);
+ff.addColor(params, 'fillColor').name('color').onChange(v => uniforms.uFillColor.value.set(v));
+ff.add(params, 'fillIntensity', 0, 6).name('intensity').onChange(v => { if (params.fill) uniforms.uFillIntensity.value = v; });
+ff.close();
+
+const fa = gui.addFolder('Ambient');
+fa.add(params, 'ambient', 0, 1).onChange(setU('uAmbient'));
+fa.addColor(params, 'ambientColor').name('color').onChange(v => uniforms.uAmbientColor.value.set(v));
+fa.add(params, 'exposure', 0.1, 4).onChange(setU('uExposure'));
+fa.close();
+
+const fs = gui.addFolder('Surface');
+fs.add(params, 'normalStrength', 0, 3).onChange(setU('uNormalStrength'));
+const flip = () => uniforms.uFlip.value.set(params.flipNormalX ? -1 : 1, params.flipNormalY ? -1 : 1);
+fs.add(params, 'flipNormalX').onChange(flip);
+fs.add(params, 'flipNormalY').onChange(flip);
+fs.add(params, 'specular', 0, 6).onChange(setU('uSpecular'));
+fs.add(params, 'specBase', 0, 1).name('base reflect').onChange(setU('uSpecBase'));
+fs.add(params, 'roughMin', 0.04, 1).onChange(v => uniforms.uRough.value.x = v);
+fs.add(params, 'roughMax', 0.04, 1).onChange(v => uniforms.uRough.value.y = v);
+fs.add(params, 'invertRough').name('invert roughness').onChange(v => uniforms.uInvertRough.value = v ? 1 : 0);
+fs.addColor(params, 'albedoTint').name('tint').onChange(v => uniforms.uTint.value.set(v));
+fs.add(params, 'albedoGamma', 0.3, 3).name('albedo gamma').onChange(setU('uAlbedoGamma'));
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  if (params.orbit) {
+    target.set(Math.cos(t * params.orbitSpeed) * aspect * 0.42, Math.sin(t * params.orbitSpeed * 1.3) * 0.38);
+  }
+  mouse.lerp(target, 0.18);
+  uniforms.uLightPos.value.set(mouse.x, mouse.y, params.lightHeight);
+  uniforms.uFillPos.value.set(-mouse.x * 1.2, -mouse.y * 0.6 + 0.1, 0.6);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
